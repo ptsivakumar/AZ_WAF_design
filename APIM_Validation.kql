@@ -1,0 +1,369 @@
+// =====================================================================
+// Central APIM behind Application Gateway WAF — validation query pack
+// Question: does every request that reaches APIM pass through a WAF,
+//           and is it blocked (Prevention) or only logged (Detection)?
+// CCoE / Siva — December 2026
+//
+// PART A  Resource Graph — configuration (Resource Graph Explorer, scope = Directory)
+// PART B  Log Analytics — traffic evidence (the workspace holding APIM + App GW logs)
+// PART C  PowerShell / CLI — exact path order (authoritative; Resource Graph is not)
+//
+// Written from the documented schemas; not yet run against our tenant.
+// Expect to adjust a property path or two. Resource Graph only returns what
+// you can read: a partial scope looks exactly like a clean result.
+//
+// Log tables: queries use the resource-specific tables (ApiManagementGatewayLogs,
+// AGWAccessLogs, AGWFirewallLogs). If diagnostics go to AzureDiagnostics instead,
+// the equivalents are Category == "GatewayLogs" / "ApplicationGatewayAccessLog" /
+// "ApplicationGatewayFirewallLog" with _s / _d suffixed column names.
+// =====================================================================
+
+
+// =====================================================================
+// PART A — CONFIGURATION (Resource Graph)
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// A1. APIM network mode, per instance.
+//     Internal VNet = the gateway has no public endpoint; App GW is the only way in from the internet.
+//     External VNet or None = the gateway (<name>.azure-api.net and regional URLs) is public:
+//     anyone who knows the URL bypasses every WAF policy. This is the first thing to prove.
+//     v2 tiers (StandardV2 / PremiumV2) report networking differently — check those by hand.
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.apimanagement/service"
+| extend vnetType = tostring(properties.virtualNetworkType),
+         publicAccess = tostring(properties.publicNetworkAccess),
+         gatewayUrl = tostring(properties.gatewayUrl),
+         subnet = tostring(properties.virtualNetworkConfiguration.subnetResourceId),
+         extraRegions = array_length(properties.additionalLocations)
+| extend verdict = case(vnetType =~ "Internal", "OK - gateway not reachable from the internet",
+                        vnetType =~ "External", "BYPASS RISK - public gateway; check NSG in A3",
+                        "BYPASS RISK - no VNet; public gateway")
+| project subscriptionId, resourceGroup, name, location, sku = tostring(sku.name), vnetType,
+          publicAccess, gatewayUrl, publicIPs = properties.publicIPAddresses,
+          privateIPs = properties.privateIPAddresses, extraRegions, verdict
+
+// ---------------------------------------------------------------------
+// A1b. APIM additional regions (WE / EUS / SEA). Each region has its own gateway.
+//      The primary region's network mode applies to all, but confirm each has a subnet.
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.apimanagement/service"
+| mv-expand loc = properties.additionalLocations
+| project name, region = tostring(loc.location),
+          subnet = tostring(loc.virtualNetworkConfiguration.subnetResourceId),
+          publicIPs = loc.publicIPAddresses, privateIPs = loc.privateIPAddresses,
+          gatewayDisabled = tobool(loc.disableGateway)
+
+// ---------------------------------------------------------------------
+// A1c. Host names configured on APIM itself.
+//      A Proxy host name that public DNS points at APIM (not at App GW) is a direct path.
+//      Compare each one with public DNS: it should resolve to an App GW, never to APIM.
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.apimanagement/service"
+| mv-expand h = properties.hostnameConfigurations
+| project apim = name, hostType = tostring(h.type), hostName = tostring(h.hostName)
+| order by apim asc, hostType asc
+
+// ---------------------------------------------------------------------
+// A2. Private endpoints into APIM.
+//     Every caller using one of these reaches APIM without any WAF.
+//     Decide whether each is an accepted internal path, and record it.
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.network/privateendpoints"
+| extend conns = array_concat(properties.privateLinkServiceConnections,
+                              properties.manualPrivateLinkServiceConnections)
+| mv-expand c = conns
+| extend target = tolower(tostring(c.properties.privateLinkServiceId))
+| where target contains "/microsoft.apimanagement/service/"
+| project subscriptionId, resourceGroup, privateEndpoint = name,
+          apim = tostring(split(target, "/")[-1]), subnet = tostring(properties.subnet.id)
+
+// ---------------------------------------------------------------------
+// A3. Inbound ALLOW rules on the NSGs of the APIM subnets (primary + additional regions).
+//     Expected: 443 only from the App GW subnets (plus ApiManagement 3443 and the
+//     platform rules Microsoft documents). Any broader source on 443 is a bypass path.
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.network/networksecuritygroups"
+| mv-expand s = properties.subnets
+| extend subnetId = tolower(tostring(s.id))
+| join kind=inner (
+    resources
+    | where type =~ "microsoft.apimanagement/service"
+    | extend subs = array_concat(pack_array(properties.virtualNetworkConfiguration.subnetResourceId),
+                                 properties.additionalLocations)
+    | mv-expand x = subs
+    | extend subnetId = tolower(coalesce(tostring(x.virtualNetworkConfiguration.subnetResourceId), tostring(x)))
+    | where isnotempty(subnetId)
+    | project apim = name, subnetId
+  ) on subnetId
+| mv-expand r = properties.securityRules
+| where tostring(r.properties.direction) == "Inbound" and tostring(r.properties.access) == "Allow"
+| project apim, nsg = name, rule = tostring(r.name), priority = toint(r.properties.priority),
+          source = coalesce(tostring(r.properties.sourceAddressPrefix), tostring(r.properties.sourceAddressPrefixes)),
+          ports = coalesce(tostring(r.properties.destinationPortRange), tostring(r.properties.destinationPortRanges))
+| order by apim asc, priority asc
+
+// ---------------------------------------------------------------------
+// A4. Every listener on every gateway, the rule behind it, and the WAF policy in force.
+//     Look for: listeners not using the apim path map (a Basic rule straight to
+//     apim-address-pool skips the whitelist), HTTP/80 listeners, unexpected host names,
+//     and listener-level policies (they replace the gateway policy for that listener).
+//     Precedence: path-rule policy > listener policy > gateway policy.
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.network/applicationgateways"
+| mv-expand l = properties.httpListeners
+| extend listenerId = tolower(tostring(l.id))
+| project gateway = name, location, listenerId, listener = tostring(l.name),
+          host = coalesce(tostring(l.properties.hostName), tostring(l.properties.hostNames)),
+          protocol = tostring(l.properties.protocol),
+          port = tostring(split(tostring(l.properties.frontendPort.id), "/")[-1]),
+          frontend = tostring(split(tostring(l.properties.frontendIPConfiguration.id), "/")[-1]),
+          listenerPolicy = tostring(split(tostring(l.properties.firewallPolicy.id), "/")[-1]),
+          gatewayPolicy = tostring(split(tostring(properties.firewallPolicy.id), "/")[-1])
+| join kind=leftouter (
+    resources
+    | where type =~ "microsoft.network/applicationgateways"
+    | mv-expand r = properties.requestRoutingRules
+    | project listenerId = tolower(tostring(r.properties.httpListener.id)),
+              routingRule = tostring(r.name), ruleType = tostring(r.properties.ruleType),
+              target = coalesce(tostring(split(tostring(r.properties.urlPathMap.id), "/")[-1]),
+                                tostring(split(tostring(r.properties.backendAddressPool.id), "/")[-1]),
+                                tostring(split(tostring(r.properties.redirectConfiguration.id), "/")[-1]))
+  ) on listenerId
+| project-away listenerId, listenerId1
+| order by gateway asc, listener asc
+
+// ---------------------------------------------------------------------
+// A5. Path rules IN ORDER, with the WAF policy each one carries.
+//     Application Gateway uses the FIRST listed path that matches, not the most specific.
+//     pathOrder is the evaluation order. If Resource Graph rejects with_itemindex, use PART C.
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.network/applicationgateways"
+| extend gatewayPolicy = tostring(split(tostring(properties.firewallPolicy.id), "/")[-1])
+| mv-expand pm = properties.urlPathMaps
+| mv-expand with_itemindex = pathOrder pr = pm.properties.pathRules
+| extend pathPolicy = tostring(split(tostring(pr.properties.firewallPolicy.id), "/")[-1])
+| project gateway = name, location, pathMap = tostring(pm.name), pathOrder,
+          pathRule = tostring(pr.name), paths = pr.properties.paths,
+          pool = tostring(split(tostring(pr.properties.backendAddressPool.id), "/")[-1]),
+          wafPolicy = iff(isnotempty(pathPolicy), pathPolicy, strcat("(listener or gateway) ", gatewayPolicy)),
+          defaultPool = tostring(split(tostring(pm.properties.defaultBackendAddressPool.id), "/")[-1])
+| order by gateway asc, pathMap asc, pathOrder asc
+
+// ---------------------------------------------------------------------
+// A6. SHADOWED PATHS — a wildcard path listed earlier captures a later, more specific one.
+//     Each row means the later rule (and its WAF policy) never applies to those requests.
+//     /bdap/* vs /bdap/prd/azure-openai/* is the known case; this finds any others.
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.network/applicationgateways"
+| mv-expand pm = properties.urlPathMaps
+| mv-expand with_itemindex = ord pr = pm.properties.pathRules
+| mv-expand p = pr.properties.paths
+| project gw = name, map = tostring(pm.name), ord, rule = tostring(pr.name), path = tostring(p)
+| join kind=inner (
+    resources
+    | where type =~ "microsoft.network/applicationgateways"
+    | mv-expand pm = properties.urlPathMaps
+    | mv-expand with_itemindex = ord2 pr = pm.properties.pathRules
+    | mv-expand p = pr.properties.paths
+    | project gw = name, map = tostring(pm.name), ord2, rule2 = tostring(pr.name), path2 = tostring(p)
+  ) on gw, map
+| where ord < ord2 and rule != rule2 and path endswith "*"
+      and path2 startswith trim_end(@"\*", path)
+| project gateway = gw, pathMap = map, winningRule = rule, winningPath = path,
+          shadowedRule = rule2, shadowedPath = path2
+
+// ---------------------------------------------------------------------
+// A7. WAF policies — mode, attachment and request-body settings.
+//     enforceBodyLimit = false means bodies larger than inspectLimitKB are NOT blocked;
+//     only the first inspectLimitKB is inspected and the rest reaches APIM unseen.
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.network/applicationgatewaywebapplicationfirewallpolicies"
+| extend ps = properties.policySettings
+| extend attachedTo = array_length(properties.applicationGateways) + array_length(properties.httpListeners)
+                      + array_length(properties.pathBasedRules)
+| project subscriptionId, resourceGroup, name, location,
+          state = tostring(ps.state), mode = tostring(ps.mode),
+          bodyInspection = tobool(ps.requestBodyCheck), inspectLimitKB = toint(ps.requestBodyInspectLimitInKB),
+          enforceBodyLimit = tobool(ps.requestBodyEnforcement), maxBodyKB = toint(ps.maxRequestBodySizeInKb),
+          enforceUploadLimit = tobool(ps.fileUploadEnforcement), uploadLimitMB = toint(ps.fileUploadLimitInMb),
+          attachedTo, exclusions = array_length(properties.managedRules.exclusions),
+          customRules = array_length(properties.customRules)
+| extend flags = strcat(iff(mode != "Prevention", "DETECTION; ", ""),
+                        iff(coalesce(attachedTo, 0) == 0, "NOT ATTACHED; ", ""),
+                        iff(bodyInspection == false, "BODY NOT INSPECTED; ", ""),
+                        iff(enforceBodyLimit == false, "LARGE BODIES PASS PARTLY UNINSPECTED; ", ""))
+| order by name asc
+
+// ---------------------------------------------------------------------
+// A8. Managed-rule overrides per policy — disabled and log-only rules.
+//     The Tenable policies are expected to be high; any other policy with overrides needs a reason.
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.network/applicationgatewaywebapplicationfirewallpolicies"
+| mv-expand rs = properties.managedRules.managedRuleSets
+| mv-expand g = rs.ruleGroupOverrides
+| mv-expand r = g.rules
+| summarize disabled = countif(tostring(r.state) =~ "Disabled"),
+            logOnly = countif(tostring(r.action) =~ "Log"),
+            overridden = countif(isnotempty(r.ruleId))
+         by policy = name, ruleSet = strcat(tostring(rs.ruleSetType), " ", tostring(rs.ruleSetVersion))
+| order by overridden desc
+
+// ---------------------------------------------------------------------
+// A9. Custom rules, condition by condition.
+//     For BlockOutsideTenableRanges: confirm it matches the connection address
+//     (RemoteAddr / SocketAddr), never a header such as X-Forwarded-For, which a caller can set.
+//     Any Allow action here can switch off the managed rules for matching traffic (criterion C3).
+// ---------------------------------------------------------------------
+resources
+| where type =~ "microsoft.network/applicationgatewaywebapplicationfirewallpolicies"
+| mv-expand cr = properties.customRules
+| mv-expand mc = cr.matchConditions
+| mv-expand mv = mc.matchVariables
+| project policy = name, rule = tostring(cr.name), priority = toint(cr.priority),
+          action = tostring(cr.action), state = tostring(cr.state),
+          variable = tostring(mv.variableName), selector = tostring(mv.selector),
+          operator = tostring(mc.operator), negated = tobool(mc.negationConditon),
+          valueCount = array_length(mc.matchValues)
+| extend check = case(action =~ "Allow", "ALLOW RULE - review (C3)",
+                      variable =~ "RequestHeaders" and selector has "forwarded", "SPOOFABLE - keyed on a header",
+                      "")
+| order by policy asc, priority asc
+
+
+// =====================================================================
+// PART B — TRAFFIC EVIDENCE (Log Analytics)
+// =====================================================================
+
+// ---------------------------------------------------------------------
+// B1. THE BYPASS DETECTOR. Behind App GW, APIM sees the gateway instances as the caller.
+//     Every request whose caller is NOT in an App GW subnet reached APIM some other way.
+//     Fill in the App GW subnets for all regions (prod, test, dev).
+// ---------------------------------------------------------------------
+let appGwSubnets = dynamic(["10.0.0.0/24", "10.1.0.0/24"]);   // <-- replace with the real App GW subnets
+ApiManagementGatewayLogs
+| where TimeGenerated > ago(7d)
+| extend viaAppGw = ipv4_is_in_any_range(CallerIpAddress, appGwSubnets),
+         host = tostring(parse_url(Url).Host)
+| where not(viaAppGw)
+| summarize requests = count(), firstSeen = min(TimeGenerated), lastSeen = max(TimeGenerated),
+            sampleUrl = take_any(Url)
+         by Region, host, CallerIpAddress
+| order by requests desc
+
+// ---------------------------------------------------------------------
+// B2. Which host names reach APIM. *.azure-api.net (or regional.azure-api.net)
+//     traffic from outside the App GW subnets means callers use the APIM default
+//     endpoints directly.
+// ---------------------------------------------------------------------
+let appGwSubnets = dynamic(["10.0.0.0/24", "10.1.0.0/24"]);   // <-- same list as B1
+ApiManagementGatewayLogs
+| where TimeGenerated > ago(7d)
+| extend host = tostring(parse_url(Url).Host),
+         viaAppGw = ipv4_is_in_any_range(CallerIpAddress, appGwSubnets)
+| summarize requests = count() by Region, host, viaAppGw
+| order by Region asc, requests desc
+
+// ---------------------------------------------------------------------
+// B3. Reconciliation — requests APIM served vs requests App GW forwarded to APIM, per hour.
+//     A persistent positive gap = traffic arriving at APIM without passing a gateway.
+//     (Retries and health probes cause small differences; look for sustained gaps.)
+// ---------------------------------------------------------------------
+let apim = ApiManagementGatewayLogs
+    | where TimeGenerated > ago(1d)
+    | summarize apimRequests = count() by hour = bin(TimeGenerated, 1h), Region;
+let agw = AGWAccessLogs
+    | where TimeGenerated > ago(1d) and BackendPoolName == "apim-address-pool"
+    | summarize agwForwarded = count() by hour = bin(TimeGenerated, 1h);
+apim
+| summarize apimRequests = sum(apimRequests) by hour
+| join kind=fullouter agw on hour
+| project hour = coalesce(hour, hour1), apimRequests, agwForwarded,
+          gap = coalesce(apimRequests, 0) - coalesce(agwForwarded, 0)
+| order by hour asc
+
+// ---------------------------------------------------------------------
+// B4. What the Detection-mode policies are letting through, by policy and path prefix.
+//     RuleId 949110 is the anomaly-score total: each one is a request Prevention would
+//     have blocked. If your logs show the total under another id, drop that filter.
+// ---------------------------------------------------------------------
+AGWFirewallLogs
+| where TimeGenerated > ago(30d)
+| where Action == "Detected" and RuleId == "949110"
+| extend policy = tostring(split(PolicyId, "/")[-1]),
+         pathPrefix = strcat("/", tostring(split(RequestUri, "/")[1]), "/")
+| summarize wouldHaveBlocked = count(), clients = dcount(ClientIp)
+         by policy, PolicyScope, pathPrefix
+| order by wouldHaveBlocked desc
+
+// ---------------------------------------------------------------------
+// B5. Request bodies larger than the 128 KB inspection limit, by host and path prefix.
+//     These are the paths that genuinely need large bodies. Every other path can get
+//     body-size enforcement switched on (or the inspection limit raised) safely.
+// ---------------------------------------------------------------------
+AGWAccessLogs
+| where TimeGenerated > ago(30d) and HttpMethod in ("POST", "PUT", "PATCH")
+| where ReceivedBytes > 128 * 1024
+| extend pathPrefix = strcat("/", tostring(split(RequestUri, "/")[1]), "/")
+| summarize requests = count(), p95KB = percentile(ReceivedBytes, 95) / 1024,
+            maxKB = max(ReceivedBytes) / 1024
+         by Host, pathPrefix
+| order by requests desc
+
+// ---------------------------------------------------------------------
+// B6. Sinkhole hits — requests the whitelist did not recognise (502 from apim-sinkpool).
+//     Shows probing, and legitimate paths missing from a region (e.g. test SEA).
+// ---------------------------------------------------------------------
+AGWAccessLogs
+| where TimeGenerated > ago(7d) and BackendPoolName == "apim-sinkpool"
+| extend pathPrefix = strcat("/", tostring(split(RequestUri, "/")[1]), "/")
+| summarize requests = count(), clients = dcount(ClientIp) by Host, pathPrefix
+| order by requests desc
+
+// ---------------------------------------------------------------------
+// B7. Scan listener — who calls api-scan* and when.
+//     Compare with our own Tenable scan schedule. Traffic outside our scan windows
+//     from Tenable ranges is not ours: Tenable's cloud scanners are shared.
+// ---------------------------------------------------------------------
+AGWAccessLogs
+| where TimeGenerated > ago(30d) and Host startswith "api-scan"
+| summarize requests = count(), distinctUris = dcount(RequestUri),
+            statuses = make_set(HttpStatus, 10)
+         by day = bin(TimeGenerated, 1d), ClientIp, Host
+| order by day desc, requests desc
+
+
+// =====================================================================
+// PART C — EXACT PATH ORDER (authoritative). Run for each of the 7 gateways.
+// =====================================================================
+// PowerShell (Az.Network):
+//
+//   $gw  = Get-AzApplicationGateway -Name <gateway> -ResourceGroupName <rg>
+//   $map = $gw.UrlPathMaps | Where-Object Name -eq 'apim-gateway-path-map-name'
+//   $i = 0
+//   $map.PathRules | ForEach-Object {
+//     [pscustomobject]@{
+//       Order     = $i++
+//       Rule      = $_.Name
+//       Paths     = $_.Paths -join ', '
+//       Pool      = ($_.BackendAddressPool.Id -split '/')[-1]
+//       WafPolicy = if ($_.FirewallPolicy) { ($_.FirewallPolicy.Id -split '/')[-1] } else { '(listener/gateway)' }
+//     }
+//   } | Format-Table -AutoSize
+//
+// Azure CLI:
+//
+//   az network application-gateway url-path-map show -g <rg> --gateway-name <gateway> \
+//     -n apim-gateway-path-map-name \
+//     --query "pathRules[].{rule:name, paths:join(', ', paths), waf:firewallPolicy.id}" -o table
+// =====================================================================
